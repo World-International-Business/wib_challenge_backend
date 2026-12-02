@@ -93,6 +93,7 @@ class RecruitmentEmailMessage(models.Model):
     subject = models.CharField(max_length=255, blank=True)
     raw_secret = models.TextField(blank=True)
     resume_file = models.FileField(storage=RecruitmentResumeStorage(), upload_to='', blank=True)
+    extra_attachments = models.JSONField(default=list, blank=True)
     status = models.CharField(max_length=30, default='unassigned')
     error_code = models.CharField(max_length=50, blank=True)
     application = models.OneToOneField('jobs.JobApplication', null=True, blank=True, on_delete=models.SET_NULL,

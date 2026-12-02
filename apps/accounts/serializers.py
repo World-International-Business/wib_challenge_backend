@@ -1,4 +1,5 @@
 import json
+import logging
 import mimetypes
 import urllib.request
 import uuid
@@ -20,6 +21,8 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.models import User
+
+logger = logging.getLogger(__name__)
 
 
 class WithUserTokenObtainPairSerializer(TokenObtainPairSerializer):
@@ -247,9 +250,11 @@ class GoogleLoginSerializer(serializers.Serializer):
                 audience=client_id,
                 clock_skew_in_seconds=120
             )
-        except ValueError:
+        except ValueError as exc:
+            logger.warning('google id_token verification rejected: %s', exc)
             raise ValidationError("Token invalide")
         except Exception:
+            logger.exception('google id_token verification failed')
             raise APIException("Vérification du token Google impossible", code='google_verification_failed')
 
         user = _google_user_from_info(info, role)
@@ -297,9 +302,11 @@ class GoogleAuthCodeSerializer(serializers.Serializer):
             }, timeout=15)
             payload = resp.json()
         except Exception:
+            logger.exception('google code exchange failed')
             raise APIException("Échange du code Google impossible", code='google_exchange_failed')
         if resp.status_code != 200 or 'id_token' not in payload:
             detail = payload.get('error_description') or payload.get('error')
+            logger.warning('google code exchange rejected: %s', detail)
             raise ValidationError(f"Code Google invalide ou expiré ({detail})" if detail else "Code Google invalide ou expiré")
 
         try:
@@ -309,9 +316,11 @@ class GoogleAuthCodeSerializer(serializers.Serializer):
                 audience=client_id,
                 clock_skew_in_seconds=120
             )
-        except ValueError:
+        except ValueError as exc:
+            logger.warning('google id_token verification rejected: %s', exc)
             raise ValidationError("Token invalide")
         except Exception:
+            logger.exception('google id_token verification failed')
             raise APIException("Vérification du token Google impossible", code='google_verification_failed')
 
         user = _google_user_from_info(info, role)
@@ -319,7 +328,7 @@ class GoogleAuthCodeSerializer(serializers.Serializer):
             from services.recruitment_email import connect_gmail_from_login
             connect_gmail_from_login(user, payload)
         except Exception:
-            pass
+            logger.exception('gmail auto-connect failed for user=%s', user.pk)
         return _google_jwt_response(user, self.context)
 
 

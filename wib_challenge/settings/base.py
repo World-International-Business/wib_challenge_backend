@@ -266,7 +266,6 @@ LOGGING = {
     'handlers': {
         'console': {
             'level': 'INFO',
-            'filters': ['require_debug_true'],
             'class': 'logging.StreamHandler',
             'formatter': 'simple'
         },
@@ -303,14 +302,29 @@ LOGGING = {
             'propagate': False,
         },
         'django.request': {
-            'handlers': ['error_file', 'mail_admins'],
+            'handlers': ['console', 'error_file', 'mail_admins'],
             'level': 'ERROR',
             'propagate': True,
         },
         'django.security': {
-            'handlers': ['error_file', 'mail_admins'],
+            'handlers': ['console', 'error_file', 'mail_admins'],
             'level': 'ERROR',
             'propagate': False,
+        },
+        'apps': {
+            'handlers': ['console', 'file'],
+            'level': 'INFO',
+            'propagate': True,
+        },
+        'services': {
+            'handlers': ['console', 'file'],
+            'level': 'INFO',
+            'propagate': True,
+        },
+        'celery': {
+            'handlers': ['console', 'file'],
+            'level': 'INFO',
+            'propagate': True,
         },
     },
 }
@@ -322,12 +336,8 @@ if os.name == 'nt' and DEBUG:
         LOGGING['handlers'].pop('file', None)
         LOGGING['handlers'].pop('error_file', None)
         LOGGING['root']['handlers'] = ['console']
-        if 'django' in LOGGING.get('loggers', {}):
-            LOGGING['loggers']['django']['handlers'] = ['console']
-        if 'django.request' in LOGGING.get('loggers', {}):
-            LOGGING['loggers']['django.request']['handlers'] = ['mail_admins']
-        if 'django.security' in LOGGING.get('loggers', {}):
-            LOGGING['loggers']['django.security']['handlers'] = ['mail_admins']
+        for logger_config in LOGGING.get('loggers', {}).values():
+            logger_config['handlers'] = ['console']
     except Exception:
         pass
 

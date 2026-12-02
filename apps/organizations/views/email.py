@@ -167,6 +167,28 @@ class EmailInboxViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.R
         response['X-Content-Type-Options'] = 'nosniff'
         return response
 
+    @extend_schema(responses={(200, '*/*'): OpenApiTypes.BINARY},
+                   description='Téléchargement privé d’une pièce jointe complémentaire (index depuis la liste attachments) ; '
+                               'JWT de l’organisation propriétaire requis.')
+    @action(detail=True, methods=['get'], url_path='messages/<int:message_id>/attachments/<int:attachment_index>')
+    def download_attachment(self, request, pk=None, message_id=None, attachment_index=None):
+        inbox = self.get_object()
+        message = get_object_or_404(RecruitmentEmailMessage, pk=message_id, inbox=inbox)
+        attachments = message.extra_attachments or []
+        if attachment_index < 0 or attachment_index >= len(attachments):
+            return Response({'detail': 'Pièce jointe introuvable.'}, status=status.HTTP_404_NOT_FOUND)
+        item = attachments[attachment_index]
+        try:
+            file = message.resume_file.storage.open(item['path'], 'rb')
+        except (FileNotFoundError, OSError):
+            return Response({'detail': 'Pièce jointe indisponible.'}, status=status.HTTP_404_NOT_FOUND)
+        response = FileResponse(file, as_attachment=True,
+                                filename=item.get('name') or 'piece-jointe',
+                                content_type=item.get('contentType') or 'application/octet-stream')
+        response['Cache-Control'] = 'private, no-store'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
     @extend_schema(request=AssignEmailSerializer, responses={200: EmailMessageSerializer,
                                                             400: OpenApiResponse(description='Message inexploitable ou déjà rattaché.'),
                                                             404: OpenApiResponse(description='Message ou offre non autorisé.')})

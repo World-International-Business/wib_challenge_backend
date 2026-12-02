@@ -91,12 +91,19 @@ class EmailMessageSerializer(serializers.ModelSerializer):
     analysis_status = serializers.CharField(source='application.analysis.status', read_only=True, default=None)
     match_score = serializers.IntegerField(source='application.match_score', read_only=True, default=None)
     needs_human_review = serializers.BooleanField(source='application.needs_human_review', read_only=True, default=None)
+    attachments = serializers.SerializerMethodField()
 
     class Meta:
         model = RecruitmentEmailMessage
         fields = ['id', 'sender', 'subject', 'status', 'error_code', 'application_id', 'analysis_state',
-                  'analysis_status', 'analysis_attempts', 'match_score', 'needs_human_review', 'received_at']
+                  'analysis_status', 'analysis_attempts', 'match_score', 'needs_human_review',
+                  'attachments', 'received_at']
         read_only_fields = fields
+
+    def get_attachments(self, obj):
+        return [{'index': index, 'name': item.get('name'), 'size': item.get('size'),
+                 'contentType': item.get('contentType')}
+                for index, item in enumerate(obj.extra_attachments or [])]
 
 
 class GmailConnectSerializer(serializers.Serializer):

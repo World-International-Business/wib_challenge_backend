@@ -31,11 +31,19 @@ from services.channel_crypto import decrypt_secret, encrypt_secret
 
 MAX_EMAIL_BYTES = 10 * 1024 * 1024
 MAX_RESUME_BYTES = 5 * 1024 * 1024
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+MAX_EXTRA_ATTACHMENTS = 10
 BATCH_SIZE = 25
 
 GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me'
 GMAIL_READONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly'
+
+CV_FILENAME = re.compile(r'cv|resume|curriculum|vitae|parcours', re.IGNORECASE)
+CANDIDACY_SUBJECT = re.compile(
+    r'\b(?:candidatures?|postulation|postuler|job application|application for|applying for|apply for|'
+    r'stages?|stagiaires?|internships?|pfe|alternances?|alternants?|apprentissages?|apprentis)\b')
+JOB_REFERENCE = re.compile(r'\[(?:JOB|ORG)-\d+\]', re.IGNORECASE)
 
 logger = logging.getLogger(__name__)
 
@@ -233,22 +241,6 @@ def normalized_words(value):
     return re.sub(r'[^\w+#]+', ' ', text).strip()
 
 
-def has_application_message(body):
-    for line in body.splitlines():
-        line = line.strip()
-        words = normalized_words(line)
-        if line == '--' or words in ('cordialement', 'bien cordialement', 'best regards', 'regards', 'sincerely'):
-            break
-        if re.match(r'^(?:le .+ a ecrit|on .+ wrote)$', words):
-            break
-        if line.startswith('>') or words in ('bonjour', 'bonsoir', 'hello', 'hi', 'madame monsieur', 'merci', 'thanks'):
-            continue
-        content = re.sub(r'https?://\S+|[\w.+-]+@[\w.-]+\.\w+', '', line)
-        if any(char.isalpha() for char in content):
-            return True
-    return False
-
-
 def parse_message(raw):
     message = BytesParser(policy=policy.default).parsebytes(raw)
     name, sender = parseaddr(str(message.get('From', '')))
@@ -268,13 +260,17 @@ def parse_message(raw):
     return message, name[:255] or sender, sender, text
 
 
+def open_offers(inbox):
+    return JobOffer.objects.filter(company_id=inbox.organization_id, status=JobOffer.Status.PUBLISHED).filter(
+        Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+
+
 def choose_offer(inbox, subject):
     organizations = re.findall(r'\[ORG-(\d+)\]', subject, flags=re.IGNORECASE)
     offers = set(re.findall(r'\[JOB-(\d+)\]', subject, flags=re.IGNORECASE))
     if any(int(value) != inbox.organization_id for value in organizations) or len(offers) > 1:
         return None
-    available = JobOffer.objects.filter(company_id=inbox.organization_id, status=JobOffer.Status.PUBLISHED).filter(
-        Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+    available = open_offers(inbox)
     if offers:
         return available.filter(pk=int(next(iter(offers)))).first()
     subject_words = f' {normalized_words(subject)} '
@@ -287,38 +283,75 @@ def choose_offer(inbox, subject):
     return None
 
 
-def pdf_attachment(message):
-    candidates = [part for part in message.walk()
-                  if part.get_filename() and str(part.get_filename()).lower().endswith('.pdf')]
-    named = [part for part in candidates if re.search(r'cv|resume|curriculum', str(part.get_filename()), re.I)]
-    selected = named if len(named) == 1 else candidates
-    if len(selected) != 1:
+def is_application_subject(inbox, subject):
+    """Nomenclature objet : candidature/postulation, stage/internship/PFE/alternance,
+    référence [JOB-x]/[ORG-x], ou titre exact d'une offre publiée non expirée."""
+    if CANDIDACY_SUBJECT.search(normalized_words(subject)) or JOB_REFERENCE.search(subject):
+        return True
+    subject_words = f' {normalized_words(subject)} '
+    return any(normalized_words(offer.title) and f' {normalized_words(offer.title)} ' in subject_words
+               for offer in open_offers(inbox))
+
+
+def _valid_pdf(content):
+    if len(content) > MAX_RESUME_BYTES or not content.startswith(b'%PDF-'):
         return None
-    for part in selected:
-        content = part.get_payload(decode=True) or b''
-        if len(content) > MAX_RESUME_BYTES or not content.startswith(b'%PDF-'):
-            continue
-        try:
-            with fitz.open(stream=content, filetype='pdf') as document:
-                if (not document.is_encrypted and 0 < document.page_count <= 50 and not document.embfile_count()
-                        and any(page.get_text().strip() or page.get_images() or page.get_drawings() for page in document)):
-                    return content
-        except Exception:
-            continue
+    try:
+        with fitz.open(stream=content, filetype='pdf') as document:
+            if (not document.is_encrypted and 0 < document.page_count <= 50 and not document.embfile_count()
+                    and any(page.get_text().strip() or page.get_images() or page.get_drawings() for page in document)):
+                return content
+    except Exception:
+        return None
     return None
 
 
-def application_parts(raw):
-    message, name, sender, body = parse_message(raw)
-    subject = normalized_words(str(message.get('Subject', '')))
-    if not re.search(r'\b(?:candidatures?|postulation|postuler|job application|application for|applying for|apply for)\b', subject):
-        raise MailboxError('candidacy_subject_required')
-    if not has_application_message(body):
-        raise MailboxError('application_message_required')
-    content = pdf_attachment(message)
-    if not content:
+def application_attachments(message):
+    """Extrait le CV PDF (obligatoire, un seul) et les pièces jointes supplémentaires."""
+    parts = []
+    for part in message.walk():
+        filename = part.get_filename()
+        if not filename:
+            continue
+        content = part.get_payload(decode=True) or b''
+        if not content or len(content) > MAX_ATTACHMENT_BYTES:
+            continue
+        parts.append({'name': str(filename)[:255], 'content': content,
+                      'content_type': part.get_content_type()})
+    pdfs = [(item, _valid_pdf(item['content'])) for item in parts if item['name'].lower().endswith('.pdf')]
+    valid = [(item, content) for item, content in pdfs if content]
+    named = [(item, content) for item, content in valid if CV_FILENAME.search(item['name'])]
+    if len(named) == 1:
+        cv_item, cv_content = named[0]
+    elif not named and len(valid) == 1:
+        cv_item, cv_content = valid[0]
+    elif valid:
+        raise MailboxError('resume_ambiguous')
+    else:
         raise MailboxError('missing_or_unsupported_resume')
-    return message, name, sender, body, content
+    extras = [item for item in parts if item is not cv_item][:MAX_EXTRA_ATTACHMENTS]
+    return cv_content, extras
+
+
+def application_parts(raw, inbox):
+    message, name, sender, body = parse_message(raw)
+    subject = str(message.get('Subject', ''))
+    if not is_application_subject(inbox, subject):
+        raise MailboxError('candidacy_subject_required')
+    content, extras = application_attachments(message)
+    return message, name, sender, body, content, extras
+
+
+def _store_extra_attachments(receipt, extras):
+    stored = []
+    for index, item in enumerate(extras):
+        base, dot, ext = item['name'].rpartition('.')
+        suffix = re.sub(r'[^\w]', '', ext)[:10] if dot else ''
+        filename = f'{uuid.uuid4().hex}-{index}' + (f'.{suffix}' if suffix else '')
+        path = receipt.resume_file.storage.save(filename, ContentFile(item['content']))
+        stored.append({'name': item['name'], 'path': path, 'size': len(item['content']),
+                       'contentType': item['content_type']})
+    return stored
 
 
 @transaction.atomic
@@ -340,17 +373,18 @@ def assign_message(message_id, offer, *, actor=None):
     if not receipt.raw_secret:
         raise MailboxError(receipt.error_code or 'message_unavailable')
     raw = base64.b64decode(decrypt_secret(receipt.raw_secret))
-    message, name, sender, body, content = application_parts(raw)
+    message, name, sender, body, content, extras = application_parts(raw, inbox)
     application = JobApplication.objects.create(
         job_offer=offer, applicant_name=name, applicant_email=sender, cover_letter=body,
         source=JobApplication.ApplicationSource.EMAIL,
     )
     receipt.resume_file.save(f'{uuid.uuid4().hex}.pdf', ContentFile(content), save=False)
+    receipt.extra_attachments = _store_extra_attachments(receipt, extras)
     receipt.application = application
     receipt.status = 'imported'
     receipt.error_code = ''
     receipt.analysis_state = 'pending' if inbox.organization.auto_analyze_applications else 'manual'
-    receipt.save(update_fields=['application', 'status', 'error_code', 'analysis_state', 'resume_file'])
+    receipt.save(update_fields=['application', 'status', 'error_code', 'analysis_state', 'resume_file', 'extra_attachments'])
     audit(inbox, 'email.application_imported', actor=actor, data={'message_id': receipt.pk, 'application_id': application.pk})
     return receipt
 
@@ -378,7 +412,7 @@ def ingest_message(inbox, validity, uid, raw):
         receipt.save(update_fields=['status', 'error_code'])
         return receipt, True
     try:
-        application_parts(raw)
+        application_parts(raw, inbox)
     except MailboxError as exc:
         receipt.status = 'incomplete'
         receipt.analysis_state = 'manual'
@@ -401,6 +435,7 @@ def ingest_message(inbox, validity, uid, raw):
 
 def _record_sync_failure(inbox, token, exc, result):
     code = str(exc) if isinstance(exc, MailboxError) else 'sync_failed'
+    logger.warning('email sync failed inbox=%s org=%s code=%s', inbox.pk, inbox.organization_id, code)
     RecruitmentEmailInbox.objects.filter(pk=inbox.pk, lease_token=token).update(
         error_code=code, failures=inbox.failures + 1,
         next_sync_at=timezone.now() + timedelta(seconds=min(3600, 60 * 2 ** min(inbox.failures, 6))),
@@ -461,6 +496,7 @@ def _sync_gmail(inbox, token):
             next_sync_at=timezone.now() + timedelta(seconds=60),
         )
         audit(inbox, 'email.sync_completed', data=result)
+        logger.info('gmail sync completed inbox=%s org=%s %s', inbox.pk, inbox.organization_id, result)
     except Exception as exc:
         _record_sync_failure(inbox, token, exc, result)
     return result
@@ -509,6 +545,7 @@ def _sync_imap(inbox, token):
             next_sync_at=timezone.now() + timedelta(seconds=60),
         )
         audit(inbox, 'email.sync_completed', data=result)
+        logger.info('imap sync completed inbox=%s org=%s %s', inbox.pk, inbox.organization_id, result)
     except Exception as exc:
         _record_sync_failure(inbox, token, exc, result)
     finally:
@@ -537,6 +574,7 @@ def connect_gmail_inbox(organization, code, redirect_uri, *, folder='INBOX', def
                       'enabled': bool(enabled), 'verified_at': timezone.now(), 'error_code': '', 'failures': 0,
                       'next_sync_at': timezone.now()})
         audit(inbox, 'email.inbox_connected', actor=actor, data={'provider': 'gmail', 'created': created})
+    logger.info('gmail inbox connected org=%s inbox=%s created=%s', organization.pk, inbox.pk, created)
     return inbox
 
 
@@ -559,6 +597,7 @@ def connect_gmail_from_login(user, token_payload):
             oauth_secret=encrypt_secret(refresh), verified_at=timezone.now(), error_code='')
         inbox.refresh_from_db()
     audit(inbox, 'email.inbox_connected', data={'provider': 'gmail', 'via': 'login', 'created': created})
+    logger.info('gmail inbox connected via login org=%s inbox=%s created=%s', organization.pk, inbox.pk, created)
     return inbox
 
 
