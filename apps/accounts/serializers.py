@@ -280,9 +280,10 @@ class GoogleAuthCodeSerializer(serializers.Serializer):
             raise APIException("Authentification Google non configurée", code='google_auth_not_configured')
 
         # Le frontend peut préciser la redirect_uri utilisée (doit être dans la liste
-        # autorisée) ; sinon on prend la première configurée.
+        # autorisée) ; 'postmessage' est le pseudo-URI du flux popup GSI. Sinon on
+        # prend la première configurée.
         requested = (attrs.get('redirect_uri') or '').strip()
-        redirect_uri = requested if requested in allowed else allowed[0]
+        redirect_uri = requested if requested in allowed or requested == 'postmessage' else allowed[0]
 
         import requests
         try:
@@ -297,7 +298,8 @@ class GoogleAuthCodeSerializer(serializers.Serializer):
         except Exception:
             raise APIException("Échange du code Google impossible", code='google_exchange_failed')
         if resp.status_code != 200 or 'id_token' not in payload:
-            raise ValidationError("Code Google invalide ou expiré")
+            detail = payload.get('error_description') or payload.get('error')
+            raise ValidationError(f"Code Google invalide ou expiré ({detail})" if detail else "Code Google invalide ou expiré")
 
         try:
             info = id_token.verify_oauth2_token(
