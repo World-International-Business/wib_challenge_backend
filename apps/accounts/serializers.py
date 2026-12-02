@@ -244,7 +244,8 @@ class GoogleLoginSerializer(serializers.Serializer):
             info = id_token.verify_oauth2_token(
                 id_token_str,
                 google_requests.Request(),
-                audience=client_id
+                audience=client_id,
+                clock_skew_in_seconds=120
             )
         except ValueError:
             raise ValidationError("Token invalide")
@@ -305,7 +306,8 @@ class GoogleAuthCodeSerializer(serializers.Serializer):
             info = id_token.verify_oauth2_token(
                 payload['id_token'],
                 google_requests.Request(),
-                audience=client_id
+                audience=client_id,
+                clock_skew_in_seconds=120
             )
         except ValueError:
             raise ValidationError("Token invalide")
