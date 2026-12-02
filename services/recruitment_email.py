@@ -2,6 +2,7 @@ import base64
 import hashlib
 import imaplib
 import ipaddress
+import logging
 import re
 import socket
 import ssl
@@ -35,6 +36,20 @@ BATCH_SIZE = 25
 GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me'
 GMAIL_READONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly'
+
+logger = logging.getLogger(__name__)
+
+
+def _google_error_detail(response):
+    """Extrait le motif d'erreur Google sans jamais journaliser de token."""
+    try:
+        payload = response.json()
+    except Exception:
+        return response.text[:300]
+    error = payload.get('error')
+    if isinstance(error, dict):
+        return {k: error.get(k) for k in ('status', 'message', 'reason') if error.get(k)}
+    return payload.get('error_description') or error
 
 
 class MailboxError(Exception):
@@ -111,6 +126,7 @@ def _google_token(data):
     except Exception as exc:
         raise MailboxError('oauth_exchange_failed') from exc
     if response.status_code != 200 or not payload.get('access_token'):
+        logger.warning('google token exchange failed: %s', _google_error_detail(response))
         raise MailboxError('oauth_token_rejected')
     return payload
 
@@ -132,8 +148,10 @@ def gmail_api(access_token, path, params=None):
     except Exception as exc:
         raise MailboxError('connection_failed') from exc
     if response.status_code in (401, 403):
+        logger.warning('gmail api %s rejected: %s', path, _google_error_detail(response))
         raise MailboxError('oauth_token_invalid')
     if response.status_code != 200:
+        logger.warning('gmail api %s failed (%s): %s', path, response.status_code, _google_error_detail(response))
         raise MailboxError('connection_failed')
     return response.json()
 
