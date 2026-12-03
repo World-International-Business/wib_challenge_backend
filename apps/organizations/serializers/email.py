@@ -3,7 +3,6 @@ from datetime import timedelta
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.jobs.models import JobOffer
 from apps.organizations.models import RecruitmentEmailInbox, RecruitmentEmailMessage
 from apps.organizations.serializers import StrictBooleanField
 from services.channel_crypto import encrypt_secret
@@ -12,24 +11,16 @@ from services.channel_crypto import encrypt_secret
 class EmailInboxSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=False, trim_whitespace=False, max_length=1024)
     enabled = StrictBooleanField(required=False)
-    default_offer = serializers.PrimaryKeyRelatedField(queryset=JobOffer.objects.none(), required=False, allow_null=True)
     pending_assignment_count = serializers.IntegerField(read_only=True, default=0)
     pending_analysis_count = serializers.IntegerField(read_only=True, default=0)
     sync_status = serializers.SerializerMethodField()
 
     class Meta:
         model = RecruitmentEmailInbox
-        fields = ['id', 'provider', 'host', 'username', 'password', 'folder', 'default_offer', 'enabled',
+        fields = ['id', 'provider', 'host', 'username', 'password', 'folder', 'enabled',
                   'verified_at', 'last_sync_at', 'next_sync_at', 'error_code',
                   'pending_assignment_count', 'pending_analysis_count', 'sync_status', 'created_at']
         read_only_fields = ['id', 'provider', 'verified_at', 'last_sync_at', 'next_sync_at', 'error_code', 'created_at']
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        user = self.context.get('request').user if self.context.get('request') else None
-        organization = getattr(user, 'organization', None)
-        if organization:
-            self.fields['default_offer'].queryset = JobOffer.objects.filter(company=organization)
 
     def get_sync_status(self, obj) -> str:
         if obj.error_code:
@@ -115,15 +106,7 @@ class GmailConnectSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=2048)
     redirect_uri = serializers.CharField(required=False, allow_blank=True, max_length=255)
     folder = serializers.CharField(default='INBOX', max_length=255)
-    default_offer = serializers.PrimaryKeyRelatedField(queryset=JobOffer.objects.none(), required=False, allow_null=True)
     enabled = StrictBooleanField(required=False, default=True)
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        user = self.context.get('request').user if self.context.get('request') else None
-        organization = getattr(user, 'organization', None)
-        if organization:
-            self.fields['default_offer'].queryset = JobOffer.objects.filter(company=organization)
 
     def validate_folder(self, value):
         value = value.strip()

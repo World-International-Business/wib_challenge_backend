@@ -148,6 +148,33 @@ Statuts contrat : `not_prepared | sent | signed | rejected | expired`.
 7. Mes candidatures (statut, convocation entretien, évaluations assignées)
 8. Pages publiques : réservation créneau, consultation/signature contrat + OTP
 
+## 5bis. Boîtes de candidature email (Wiba 100 % automatique)
+
+Wiba connecte et exploite les boîtes de candidature **sans aucune configuration recruteur** : extraction de l'offre ciblée (référence `[JOB-x]`/`[ORG-x]`, lien `/offres/{id}` ou `?job_id=`, titre exact), validation catalogue (publiée, non expirée, même organisation), création du dossier et analyse IA — le tout automatiquement. Le nombre de boîtes connectées par organisation est **illimité**.
+
+### API
+
+- `GET/POST /api/email-inboxes/` — liste / création IMAP (`host`, `username`, `password` write-only, `folder` ASCII ; créer désactivé → `test/` → `PATCH enabled=true`)
+- `POST /api/email-inboxes/gmail-connect/` — `{code, redirect_uri?, folder?, enabled?}` connexion Gmail OAuth (recommandé ; consentement `access_type=offline`, `prompt=consent`, scope `gmail.readonly`). `folder` = libellé Gmail (`INBOX` défaut). **Pas de `defaultOffer`** — il n'existe plus.
+- `POST /api/email-inboxes/{id}/test/`, `POST /api/email-inboxes/{id}/sync/` (202 = mis en file)
+- `GET /api/email-inboxes/{id}/messages/` — suivi lecture seule : `status`, `errorCode`, `analysisState`, `analysisStatus`, `matchScore`, `needsHumanReview`, `attachments[]`
+- `GET .../messages/{mid}/resume/`, `.../original/`, `.../attachments/{index}/` — téléchargements JWT privés (fetch authentifié → Blob)
+- `POST .../messages/{mid}/assign/` `{offerId}` — **secours manuel uniquement**, fonctionne aussi sur les messages `rejected` ; ne pas mettre en avant
+
+### Statuts message
+
+- `imported` : dossier créé + analyse lancée
+- `rejected` : offre non retenue — `errorCode` = `offer_not_found` | `offer_expired` | `offer_closed` | `offer_ambiguous`
+- `incomplete` : éléments manquants — `errorCode` = `candidacy_subject_required` | `resume_ambiguous` | `missing_or_unsupported_resume` | `invalid_sender` | `automated_message` | `message_too_large`
+- `ignored` : message automatique/newsletter ignoré
+- `analysisState` : `pending | processing | done | failed | manual | cancelled`
+
+### UX attendue (page /organization/profil)
+
+- Une seule action : **« Connecter ma boîte Gmail »**. Pas de MODE B/IMAP manuel, pas de champ offre par défaut, pas de configuration dossier.
+- Pas de boutons « Configurer »/« Consulter » nécessaires au quotidien : synchro automatique ~60 s, traitement automatique. Une vue de suivi lecture seule est acceptable.
+- `pendingAssignmentCount` inclut les `rejected` à revoir.
+
 ## 6. Contraintes UX
 
 - Afficher les erreurs API telles quelles (`detail`, `error`, `code`) — les codes métier (`conversation_closed`, `stale_decision`, `JOB_OFFER_CLOSED`, `APPLICATION_ALREADY_EXISTS`…) doivent avoir un message utilisateur clair.

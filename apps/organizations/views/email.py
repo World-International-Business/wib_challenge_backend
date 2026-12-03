@@ -34,7 +34,7 @@ class EmailInboxViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.R
     def get_queryset(self):
         organization = getattr(self.request.user, 'organization', None)
         return RecruitmentEmailInbox.objects.filter(organization=organization).annotate(
-            pending_assignment_count=Count('messages', filter=Q(messages__status='unassigned')),
+            pending_assignment_count=Count('messages', filter=Q(messages__status__in=['unassigned', 'rejected'])),
             pending_analysis_count=Count('messages', filter=Q(messages__analysis_state__in=['pending', 'processing'])),
         ).order_by('pk')
 
@@ -57,7 +57,6 @@ class EmailInboxViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.R
                 organization, serializer.validated_data['code'],
                 serializer.validated_data.get('redirect_uri') or '',
                 folder=serializer.validated_data['folder'],
-                default_offer=serializer.validated_data.get('default_offer'),
                 enabled=serializer.validated_data.get('enabled', True),
                 actor=request.user)
         except MailboxError as exc:
@@ -70,9 +69,11 @@ class EmailInboxViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.R
         'mot de passe d’application ; pour Gmail, préférer /gmail-connect/ (OAuth). '
         'Secret chiffré et jamais renvoyé. '
         'Créer désactivé, tester avec /test/, puis PATCH enabled=true. '
-        'Dossier ASCII dédié recommandé. defaultOffer est optionnel et doit appartenir à l’organisation ; '
-        'sans offre certaine, le message reste à rattacher. Lecture non destructive, y compris des emails déjà lus. '
-        'Plusieurs dossiers/boîtes peuvent être connectés, une connexion par dossier.'))
+        'Dossier ASCII dédié recommandé. L’offre ciblée est résolue automatiquement '
+        '(référence [JOB-x], lien, titre) ; sans offre identifiable et valide, le message '
+        'est journalisé status=rejected sans dossier. Lecture non destructive, y compris '
+        'des emails déjà lus. Plusieurs dossiers/boîtes peuvent être connectés, une '
+        'connexion par dossier.'))
     def create(self, request, *args, **kwargs):
         return super().create(request, *args, **kwargs)
 
@@ -124,7 +125,8 @@ class EmailInboxViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.R
         return Response({'status': 'queued', 'inboxIds': [inbox.pk]}, status=status.HTTP_202_ACCEPTED)
 
     @extend_schema(responses=EmailMessageSerializer(many=True), description=(
-        'Messages de cette connexion uniquement. status=unassigned nécessite un rattachement humain. '
+        'Messages de cette connexion uniquement. status=rejected : offre introuvable/expirée/ambiguë, aucun dossier créé ; '
+        'le rattachement manuel /assign reste possible en secours. '
         'analysisState décrit la file email ; analysisStatus, matchScore et needsHumanReview reflètent le dossier réel. '
         'Aucun corps de message, pièce jointe brute ou secret n’est exposé.'))
     @action(detail=True, methods=['get'], url_path='messages')

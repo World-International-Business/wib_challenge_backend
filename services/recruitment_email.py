@@ -260,37 +260,93 @@ def parse_message(raw):
     return message, name[:255] or sender, sender, text
 
 
-def open_offers(inbox):
-    return JobOffer.objects.filter(company_id=inbox.organization_id, status=JobOffer.Status.PUBLISHED).filter(
-        Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
+def offer_is_open(offer):
+    return (offer.status == JobOffer.Status.PUBLISHED
+            and (offer.expires_at is None or offer.expires_at > timezone.now()))
 
 
-def choose_offer(inbox, subject):
-    organizations = re.findall(r'\[ORG-(\d+)\]', subject, flags=re.IGNORECASE)
-    offers = set(re.findall(r'\[JOB-(\d+)\]', subject, flags=re.IGNORECASE))
-    if any(int(value) != inbox.organization_id for value in organizations) or len(offers) > 1:
-        return None
-    available = open_offers(inbox)
-    if offers:
-        return available.filter(pk=int(next(iter(offers)))).first()
-    subject_words = f' {normalized_words(subject)} '
-    matches = [offer for offer in available if normalized_words(offer.title)
-               and f' {normalized_words(offer.title)} ' in subject_words]
-    if len(matches) == 1:
-        return matches[0]
-    if matches and len({normalized_words(offer.title) for offer in matches}) == 1:
-        return next((offer for offer in matches if offer.pk == inbox.default_offer_id), None)
-    return None
+def _offer_ids_in_text(text):
+    ids = set()
+    for match in re.finditer(r'(?:offres?|jobs?|emplois?|postes?)/(\d+)', text, re.IGNORECASE):
+        ids.add(int(match.group(1)))
+    for match in re.finditer(r'[?&](?:offer|job|offre|emploi|poste|offer_id|job_id)=(\d+)', text, re.IGNORECASE):
+        ids.add(int(match.group(1)))
+    return ids
 
 
-def is_application_subject(inbox, subject):
-    """Nomenclature objet : candidature/postulation, stage/internship/PFE/alternance,
-    référence [JOB-x]/[ORG-x], ou titre exact d'une offre publiée non expirée."""
-    if CANDIDACY_SUBJECT.search(normalized_words(subject)) or JOB_REFERENCE.search(subject):
+def _closed_offer_error(offer):
+    if offer.status == JobOffer.Status.EXPIRED or (offer.expires_at and offer.expires_at <= timezone.now()):
+        return 'offer_expired'
+    return 'offer_closed'
+
+
+def resolve_offer(inbox, subject, body='', attachment_names=()):
+    """Identifie l'offre ciblée par une candidature. Retourne (offre, code_erreur).
+
+    Signaux : références [JOB-x]/[ORG-x], liens contenant un id d'offre
+    (/offres/12, ?job_id=12...), titre exact d'une offre du catalogue.
+    Objet, corps et noms des pièces jointes sont exploités. Une offre
+    n'est retenue que si elle est publiée et non expirée ; plusieurs
+    candidates → ambiguë ; introuvable/fermée/expirée → code dédié.
+    """
+    text = '\n'.join([subject, body, ' '.join(attachment_names)])
+    organizations = {int(value) for value in re.findall(r'\[ORG-(\d+)\]', text, flags=re.IGNORECASE)}
+    if organizations - {inbox.organization_id}:
+        return None, 'offer_not_found'
+    job_refs = {int(value) for value in re.findall(r'\[JOB-(\d+)\]', text, flags=re.IGNORECASE)}
+    org_offers = list(JobOffer.objects.filter(company_id=inbox.organization_id))
+    by_id = {offer.pk: offer for offer in org_offers}
+    if job_refs:
+        if any(offer_id not in by_id for offer_id in job_refs):
+            return None, 'offer_not_found'
+        if len(job_refs) > 1:
+            return None, 'offer_ambiguous'
+        offer = by_id[next(iter(job_refs))]
+        return (offer, '') if offer_is_open(offer) else (None, _closed_offer_error(offer))
+    url_ids = _offer_ids_in_text(text)
+    own_ids = {offer_id for offer_id in url_ids if offer_id in by_id}
+    if url_ids and not own_ids:
+        return None, 'offer_not_found'
+    if own_ids:
+        if len(own_ids) > 1:
+            return None, 'offer_ambiguous'
+        offer = by_id[next(iter(own_ids))]
+        return (offer, '') if offer_is_open(offer) else (None, _closed_offer_error(offer))
+    haystack = f' {normalized_words(text)} '
+    open_candidates = []
+    closed_candidates = []
+    for offer in org_offers:
+        title = normalized_words(offer.title)
+        if title and f' {title} ' in haystack:
+            (open_candidates if offer_is_open(offer) else closed_candidates).append(offer)
+    open_candidates = {offer.pk: offer for offer in open_candidates}
+    if len(open_candidates) == 1:
+        return next(iter(open_candidates.values())), ''
+    if len(open_candidates) > 1:
+        return None, 'offer_ambiguous'
+    if closed_candidates:
+        return None, 'offer_expired' if any(
+            offer.status == JobOffer.Status.EXPIRED
+            or (offer.expires_at and offer.expires_at <= timezone.now())
+            for offer in closed_candidates) else 'offer_closed'
+    return None, 'offer_not_found'
+
+
+def is_application_subject(inbox, subject, body=''):
+    """Nomenclature candidature : objet ou corps (candidature/postulation,
+    stage/internship/PFE/alternance, référence [JOB-x]/[ORG-x], lien d'offre)
+    ou titre exact d'une offre publiée non expirée."""
+    text = f'{subject}\n{body}'
+    if CANDIDACY_SUBJECT.search(normalized_words(text)) or JOB_REFERENCE.search(text):
         return True
-    subject_words = f' {normalized_words(subject)} '
-    return any(normalized_words(offer.title) and f' {normalized_words(offer.title)} ' in subject_words
-               for offer in open_offers(inbox))
+    haystack = f' {normalized_words(text)} '
+    offers = list(JobOffer.objects.filter(company_id=inbox.organization_id, status=JobOffer.Status.PUBLISHED).filter(
+        Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now())))
+    if any(normalized_words(offer.title) and f' {normalized_words(offer.title)} ' in haystack
+           for offer in offers):
+        return True
+    open_ids = {offer.pk for offer in offers}
+    return bool(_offer_ids_in_text(text) & open_ids)
 
 
 def _valid_pdf(content):
@@ -336,7 +392,7 @@ def application_attachments(message):
 def application_parts(raw, inbox):
     message, name, sender, body = parse_message(raw)
     subject = str(message.get('Subject', ''))
-    if not is_application_subject(inbox, subject):
+    if not is_application_subject(inbox, subject, body):
         raise MailboxError('candidacy_subject_required')
     content, extras = application_attachments(message)
     return message, name, sender, body, content, extras
@@ -412,7 +468,10 @@ def ingest_message(inbox, validity, uid, raw):
         receipt.save(update_fields=['status', 'error_code'])
         return receipt, True
     try:
-        application_parts(raw, inbox)
+        message, _, _, body = parse_message(raw)
+        subject = str(message.get('Subject', ''))
+        if not is_application_subject(inbox, subject, body):
+            raise MailboxError('candidacy_subject_required')
     except MailboxError as exc:
         receipt.status = 'incomplete'
         receipt.analysis_state = 'manual'
@@ -420,15 +479,29 @@ def ingest_message(inbox, validity, uid, raw):
         receipt.save(update_fields=['status', 'analysis_state', 'error_code'])
         audit(inbox, 'email.application_incomplete', data={'message_id': receipt.pk, 'error_code': receipt.error_code})
         return receipt, True
-    offer = choose_offer(inbox, str(message.get('Subject', '')))
-    if offer:
-        try:
-            receipt = assign_message(receipt.pk, offer)
-        except MailboxError as exc:
-            receipt.error_code = str(exc)
-            receipt.save(update_fields=['error_code'])
-    else:
-        receipt.error_code = 'offer_assignment_required'
+    try:
+        application_attachments(message)
+    except MailboxError as exc:
+        receipt.status = 'incomplete'
+        receipt.analysis_state = 'manual'
+        receipt.error_code = str(exc)
+        receipt.save(update_fields=['status', 'analysis_state', 'error_code'])
+        audit(inbox, 'email.application_incomplete', data={'message_id': receipt.pk, 'error_code': receipt.error_code})
+        return receipt, True
+    attachment_names = [str(part.get_filename())[:255] for part in message.walk() if part.get_filename()]
+    offer, offer_error = resolve_offer(inbox, subject, body, attachment_names)
+    if offer is None:
+        receipt.status = 'rejected'
+        receipt.error_code = offer_error
+        receipt.analysis_state = 'manual'
+        receipt.save(update_fields=['status', 'error_code', 'analysis_state'])
+        audit(inbox, 'email.application_rejected',
+              data={'message_id': receipt.pk, 'error_code': receipt.error_code})
+        return receipt, True
+    try:
+        receipt = assign_message(receipt.pk, offer)
+    except MailboxError as exc:
+        receipt.error_code = str(exc)
         receipt.save(update_fields=['error_code'])
     return receipt, True
 
@@ -462,7 +535,7 @@ def sync_inbox(inbox_id):
 
 
 def _sync_gmail(inbox, token):
-    result = {'status': 'synced', 'processed': 0, 'created': 0, 'unassigned': 0}
+    result = {'status': 'synced', 'processed': 0, 'created': 0, 'rejected': 0}
     try:
         access = gmail_access_token(inbox)
         label = gmail_label_id(access, inbox.folder)
@@ -489,7 +562,7 @@ def _sync_gmail(inbox, token):
                     result['processed'] += 1
                     continue
                 result['created'] += int(created and receipt.status == 'imported')
-                result['unassigned'] += int(created and receipt.status == 'unassigned')
+                result['rejected'] += int(created and receipt.status == 'rejected')
             result['processed'] += 1
         RecruitmentEmailInbox.objects.filter(pk=inbox.pk, lease_token=token).update(
             last_sync_at=timezone.now(), verified_at=timezone.now(), error_code='', failures=0,
@@ -503,7 +576,7 @@ def _sync_gmail(inbox, token):
 
 
 def _sync_imap(inbox, token):
-    result = {'status': 'synced', 'processed': 0, 'created': 0, 'unassigned': 0}
+    result = {'status': 'synced', 'processed': 0, 'created': 0, 'rejected': 0}
     connection = None
     try:
         connection = open_inbox(inbox)
@@ -536,7 +609,7 @@ def _sync_imap(inbox, token):
                     raise MailboxError('fetch_failed')
                 receipt, created = ingest_message(inbox, validity, uid, raw)
                 result['created'] += int(created and receipt.status == 'imported')
-                result['unassigned'] += int(created and receipt.status == 'unassigned')
+                result['rejected'] += int(created and receipt.status == 'rejected')
             result['processed'] += 1
             RecruitmentEmailInbox.objects.filter(pk=inbox.pk, lease_token=token).update(
                 uid_validity=validity, last_uid=uid, locked_until=timezone.now() + timedelta(minutes=15))
@@ -554,7 +627,7 @@ def _sync_imap(inbox, token):
     return result
 
 
-def connect_gmail_inbox(organization, code, redirect_uri, *, folder='INBOX', default_offer=None, enabled=True, actor=None):
+def connect_gmail_inbox(organization, code, redirect_uri, *, folder='INBOX', enabled=True, actor=None):
     """Crée ou réactive une connexion Gmail OAuth pour l'organisation."""
     allowed = [u.strip() for u in (config('GOOGLE_OAUTH_REDIRECT_URI', default='') or '').split(',') if u.strip()]
     redirect_uri = redirect_uri if redirect_uri in allowed else (allowed[0] if allowed else redirect_uri)
@@ -570,7 +643,7 @@ def connect_gmail_inbox(organization, code, redirect_uri, *, folder='INBOX', def
         inbox, created = RecruitmentEmailInbox.objects.update_or_create(
             organization=organization, provider=RecruitmentEmailInbox.Provider.GMAIL,
             host='gmail', username=email_address, folder=folder,
-            defaults={'oauth_secret': encrypt_secret(refresh), 'secret': '', 'default_offer': default_offer,
+            defaults={'oauth_secret': encrypt_secret(refresh), 'secret': '',
                       'enabled': bool(enabled), 'verified_at': timezone.now(), 'error_code': '', 'failures': 0,
                       'next_sync_at': timezone.now()})
         audit(inbox, 'email.inbox_connected', actor=actor, data={'provider': 'gmail', 'created': created})

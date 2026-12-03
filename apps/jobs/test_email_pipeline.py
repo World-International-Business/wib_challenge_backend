@@ -19,7 +19,7 @@ from services.channel_crypto import decrypt_secret, encrypt_secret
 from services.cv_analyzer import Response as AnalysisResponse
 from services.recruitment_email import (
     GMAIL_READONLY_SCOPE, MailboxError, PublicIMAP, analyze_pending_messages, assign_message,
-    choose_offer, connect_gmail_from_login, ingest_message, open_inbox, public_address, sync_inbox,
+    connect_gmail_from_login, ingest_message, open_inbox, public_address, resolve_offer, sync_inbox,
 )
 
 
@@ -63,7 +63,7 @@ class EmailPipelineTests(TestCase):
         cls.foreign_offer = JobOffer.objects.create(company=cls.other_org, poste=cls.category, title='Other', status='published')
         cls.inbox = RecruitmentEmailInbox.objects.create(
             organization=cls.org, host='imap.example.test', username='rh@example.test',
-            secret=encrypt_secret('app-password'), default_offer=cls.offer,
+            secret=encrypt_secret('app-password'),
             enabled=True, verified_at=timezone.now(),
         )
 
@@ -100,7 +100,8 @@ class EmailPipelineTests(TestCase):
 
     def test_common_filter_blocks_incomplete_emails_without_creating_a_candidate(self):
         cases = [
-            (self.raw_email(subject='Facture informatique'), 'candidacy_subject_required'),
+            (self.raw_email(subject='Facture informatique', body='Veuillez trouver ci-joint votre facture.'),
+             'candidacy_subject_required'),
             (self.raw_email(attachment=False), 'missing_or_unsupported_resume'),
         ]
         with patch('services.cv_analyzer.analyze_job_application') as analyze:
@@ -120,23 +121,38 @@ class EmailPipelineTests(TestCase):
         self.assertFalse(ReviewNotification.objects.exists())
 
     def test_subject_title_matching_is_accent_insensitive_and_scoped_to_open_organization_offers(self):
-        self.inbox.default_offer = None
-        self.inbox.save()
-        self.assertEqual(choose_offer(self.inbox, 'Re: CANDIDATURE pour le poste de DEVELOPPEUR'), self.offer)
-        self.assertIsNone(choose_offer(self.inbox, 'Candidature pour Other'))
+        offer, error = resolve_offer(self.inbox, 'Re: CANDIDATURE pour le poste de DEVELOPPEUR')
+        self.assertEqual(offer, self.offer)
+        self.assertEqual(error, '')
+        offer, error = resolve_offer(self.inbox, 'Candidature pour Other')
+        self.assertIsNone(offer)
+        self.assertEqual(error, 'offer_not_found')
         self.offer.expires_at = timezone.now() - timedelta(seconds=1)
         self.offer.save()
-        self.assertIsNone(choose_offer(self.inbox, 'Candidature développeur'))
+        offer, error = resolve_offer(self.inbox, 'Candidature développeur')
+        self.assertIsNone(offer)
+        self.assertEqual(error, 'offer_expired')
 
-    def test_default_offer_does_not_capture_other_positions_or_ambiguous_subjects(self):
+    def test_offer_resolution_rejects_ambiguous_or_missing_offers(self):
         accountant = JobOffer.objects.create(company=self.org, poste=self.category, title='Comptable', status='published')
-        self.assertIsNone(choose_offer(self.inbox, 'Candidature pour un poste non précisé'))
-        self.assertIsNone(choose_offer(self.inbox, 'Candidature développeur ou comptable'))
-        self.assertEqual(choose_offer(self.inbox, 'Candidature comptable'), accountant)
+        offer, error = resolve_offer(self.inbox, 'Candidature pour un poste non précisé')
+        self.assertEqual((offer, error), (None, 'offer_not_found'))
+        offer, error = resolve_offer(self.inbox, 'Candidature développeur ou comptable')
+        self.assertEqual((offer, error), (None, 'offer_ambiguous'))
+        offer, error = resolve_offer(self.inbox, 'Candidature comptable')
+        self.assertEqual(offer, accountant)
         JobOffer.objects.create(company=self.org, poste=self.category, title='Développeur', status='published')
-        self.assertEqual(choose_offer(self.inbox, 'Candidature développeur'), self.offer)
-        self.inbox.default_offer = None
-        self.assertIsNone(choose_offer(self.inbox, 'Candidature développeur'))
+        offer, error = resolve_offer(self.inbox, 'Candidature développeur')
+        self.assertEqual((offer, error), (None, 'offer_ambiguous'))
+
+    def test_offer_resolution_uses_job_references_and_links(self):
+        offer, _ = resolve_offer(self.inbox, f'[JOB-{self.offer.pk}] Candidature')
+        self.assertEqual(offer, self.offer)
+        offer, error = resolve_offer(self.inbox, 'Candidature', body=f'Voir https://recrutement.example/offres/{self.offer.pk}')
+        self.assertEqual(offer, self.offer)
+        offer, error = resolve_offer(self.inbox, f'[JOB-{self.foreign_offer.pk}] Candidature')
+        self.assertIsNone(offer)
+        self.assertEqual(error, 'offer_not_found')
 
     def test_html_only_application_is_read_as_text_without_executing_embedded_content(self):
         raw = self.raw_email(body='<html><head><title>Test</title></head><body><p>Bonjour,</p>'
@@ -158,7 +174,7 @@ class EmailPipelineTests(TestCase):
                                          'Developpeur', 'Re: developpeur fullstack'], start=1):
             receipt, _ = ingest_message(self.inbox, '42', index, self.raw_email(subject=subject))
             self.assertNotEqual(receipt.error_code, 'candidacy_subject_required', subject)
-            self.assertIn(receipt.status, ('imported', 'unassigned'), subject)
+            self.assertIn(receipt.status, ('imported', 'rejected'), subject)
         self.assertEqual(JobApplication.objects.count(), 2)
 
     def test_extra_attachments_are_stored_and_downloadable(self):
@@ -207,8 +223,6 @@ class EmailPipelineTests(TestCase):
         self.assertFalse(JobApplication.objects.exists())
 
     def test_manual_assignment_to_a_closed_offer_is_rejected(self):
-        self.inbox.default_offer = None
-        self.inbox.save()
         receipt, _ = ingest_message(self.inbox, '42', 1, self.raw_email(subject='Candidature pour un poste à préciser'))
         self.offer.status = 'draft'
         self.offer.save()
@@ -217,7 +231,7 @@ class EmailPipelineTests(TestCase):
         self.assertFalse(JobApplication.objects.exists())
 
     def test_a_filtered_message_does_not_stop_the_next_valid_email_or_duplicate_on_retry(self):
-        filtered_raw = self.raw_email(subject='Facture informatique')
+        filtered_raw = self.raw_email(subject='Facture informatique', body='Facture mensuelle ci-jointe.')
         connection = FakeIMAP({1: filtered_raw, 2: self.raw_email()})
         with patch('services.recruitment_email.open_inbox', return_value=connection):
             result = sync_inbox(self.inbox.pk)
@@ -403,13 +417,13 @@ class EmailPipelineTests(TestCase):
         self.assertTrue(any(args[-1] == '(BODY.PEEK[])' for command, args in connection.calls if command == 'fetch'))
         self.assertTrue(all(command in ('search', 'fetch') for command, _ in connection.calls))
 
-    def test_unassigned_message_is_preserved_then_manually_assigned(self):
-        self.inbox.default_offer = None
-        self.inbox.save()
+    def test_unresolvable_offer_is_rejected_then_manually_assigned_as_fallback(self):
         result, _ = self.sync(self.raw_email(subject='Candidature pour un poste à préciser'))
-        self.assertEqual(result['unassigned'], 1)
+        self.assertEqual(result['created'], 0)
         self.assertEqual(JobApplication.objects.count(), 0)
         receipt = RecruitmentEmailMessage.objects.get()
+        self.assertEqual(receipt.status, 'rejected')
+        self.assertEqual(receipt.error_code, 'offer_not_found')
         self.assertTrue(decrypt_secret(receipt.raw_secret))
         response = self.client.post(f'/api/email-inboxes/{self.inbox.pk}/messages/{receipt.pk}/assign/',
                                     {'offerId': self.offer.pk}, format='json')
@@ -420,18 +434,24 @@ class EmailPipelineTests(TestCase):
         self.assertEqual(repeated.status_code, 200)
         self.assertEqual(JobApplication.objects.count(), 1)
 
-    def test_foreign_or_ambiguous_tags_never_fall_back_to_default(self):
+    def test_foreign_or_ambiguous_tags_never_resolve_an_offer(self):
         for subject in [f'[JOB-{self.foreign_offer.pk}]', f'[ORG-{self.other_org.pk}][JOB-{self.offer.pk}]',
                         f'[JOB-{self.offer.pk}][JOB-{self.foreign_offer.pk}]']:
-            self.assertIsNone(choose_offer(self.inbox, subject))
-        self.assertEqual(choose_offer(self.inbox, f'[ORG-{self.org.pk}][JOB-{self.offer.pk}]'), self.offer)
+            offer, error = resolve_offer(self.inbox, subject)
+            self.assertIsNone(offer)
+            self.assertEqual(error, 'offer_not_found')
+        offer, _ = resolve_offer(self.inbox, f'[ORG-{self.org.pk}][JOB-{self.offer.pk}]')
+        self.assertEqual(offer, self.offer)
 
-    def test_closed_offer_requires_human_assignment(self):
+    def test_closed_offer_rejects_the_application(self):
         self.offer.status = 'draft'
         self.offer.save()
-        self.assertIsNone(choose_offer(self.inbox, 'Candidature'))
-        result, _ = self.sync()
-        self.assertEqual(result['unassigned'], 1)
+        result, _ = self.sync(self.raw_email(subject='Candidature développeur'))
+        self.assertEqual(result['created'], 0)
+        receipt = RecruitmentEmailMessage.objects.get()
+        self.assertEqual(receipt.status, 'rejected')
+        self.assertEqual(receipt.error_code, 'offer_closed')
+        self.assertEqual(JobApplication.objects.count(), 0)
 
     def test_missing_resume_is_preserved_without_creating_or_analyzing_application(self):
         result, _ = self.sync(self.raw_email(attachment=False))
@@ -561,7 +581,7 @@ class EmailPipelineTests(TestCase):
 
     def test_connection_create_test_enable_and_secret_rotation(self):
         data = {'host': 'imap.gmail.com', 'username': 'jobs@example.test', 'password': 'an-app-password',
-                'folder': 'Recruitment', 'defaultOffer': self.offer.pk}
+                'folder': 'Recruitment'}
         response = self.client.post('/api/email-inboxes/', data, format='json')
         self.assertEqual(response.status_code, 201, response.data)
         inbox = RecruitmentEmailInbox.objects.get(pk=response.json()['id'])
@@ -587,15 +607,13 @@ class EmailPipelineTests(TestCase):
 
     def test_connection_fields_and_cross_organization_offer_are_validated(self):
         base = {'host': 'imap.gmail.com', 'username': 'jobs@example.test', 'password': 'app-password'}
-        for extra in [{'defaultOffer': self.foreign_offer.pk}, {'host': 'https://imap.gmail.com'},
+        for extra in [{'host': 'https://imap.gmail.com'},
                       {'folder': 'INBOX\r\nLOGOUT'}, {'enabled': 'false'}]:
             response = self.client.post('/api/email-inboxes/', {**base, **extra}, format='json')
             self.assertEqual(response.status_code, 400, response.data)
         self.assertEqual(self.client.patch(f'/api/email-inboxes/{self.inbox.pk}/', {'host': 'another.test'}, format='json').status_code, 400)
 
     def test_tenant_isolation_for_all_mailbox_actions_and_assignment(self):
-        self.inbox.default_offer = None
-        self.inbox.save()
         self.sync(self.raw_email(subject='Candidature pour un poste à préciser'))
         receipt = RecruitmentEmailMessage.objects.get()
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.other)}')
@@ -707,7 +725,7 @@ class GmailOAuthPipelineTests(TestCase):
         cls.offer = JobOffer.objects.create(company=cls.org, poste=cls.category, title='DevOps', status='published')
         cls.inbox = RecruitmentEmailInbox.objects.create(
             organization=cls.org, provider='gmail', host='gmail', username='rh@example.test',
-            oauth_secret=encrypt_secret('gmail-refresh-token'), default_offer=cls.offer,
+            oauth_secret=encrypt_secret('gmail-refresh-token'),
             enabled=True, verified_at=timezone.now())
 
     def setUp(self):
@@ -762,12 +780,9 @@ class GmailOAuthPipelineTests(TestCase):
             self.assertEqual(response.json()['errorCode'], error)
         self.assertEqual(RecruitmentEmailInbox.objects.filter(provider='gmail').count(), 1)
 
-    def test_gmail_connect_rejects_foreign_default_offer_and_disabled_toggle(self):
-        foreign = Organization.objects.create(
-            account=get_user_model().objects.create_user(email='f@example.test', password='x'), name='F')
-        foreign_offer = JobOffer.objects.create(company=foreign, poste=self.category, title='X', status='published')
+    def test_gmail_connect_rejects_invalid_enabled_toggle(self):
         response = self.client.post('/api/email-inboxes/gmail-connect/',
-                                    {'code': 'x', 'defaultOffer': foreign_offer.pk, 'enabled': 'yes'}, format='json')
+                                    {'code': 'x', 'enabled': 'yes'}, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertFalse(RecruitmentEmailInbox.objects.filter(provider='gmail', username='f@example.test').exists())
 

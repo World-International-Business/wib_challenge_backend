@@ -66,7 +66,6 @@ class RecruitmentEmailInbox(models.Model):
     secret = models.TextField(blank=True, default='')
     oauth_secret = models.TextField(blank=True, default='')
     folder = models.CharField(max_length=255, default='INBOX')
-    default_offer = models.ForeignKey('jobs.JobOffer', null=True, blank=True, on_delete=models.SET_NULL)
     enabled = models.BooleanField(default=False)
     verified_at = models.DateTimeField(null=True, blank=True)
     last_sync_at = models.DateTimeField(null=True, blank=True)
