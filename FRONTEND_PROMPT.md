@@ -155,7 +155,7 @@ Wiba connecte et exploite les boîtes de candidature **sans aucune configuration
 ### API
 
 - `GET/POST /api/email-inboxes/` — liste / création IMAP (`host`, `username`, `password` write-only, `folder` ASCII ; créer désactivé → `test/` → `PATCH enabled=true`)
-- `POST /api/email-inboxes/gmail-connect/` — `{code, redirect_uri?, folder?, enabled?}` connexion Gmail OAuth (recommandé ; consentement `access_type=offline`, `prompt=consent`, scope `gmail.readonly`). `folder` = libellé Gmail (`INBOX` défaut). **Pas de `defaultOffer`** — il n'existe plus.
+- `POST /api/email-inboxes/gmail-connect/` — `{code, redirect_uri?, folder?, enabled?}` connexion Gmail OAuth (recommandé ; consentement `access_type=offline`, `prompt=consent`, scope `gmail.readonly`). `folder` = libellé Gmail (`INBOX` défaut). `defaultOffer` est **déprécié** : toujours `null` en réponse, ignoré en entrée — le retirer des schémas frontend (le mapping est automatique).
 - `POST /api/email-inboxes/{id}/test/`, `POST /api/email-inboxes/{id}/sync/` (202 = mis en file)
 - `GET /api/email-inboxes/{id}/messages/` — suivi lecture seule : `status`, `errorCode`, `analysisState`, `analysisStatus`, `matchScore`, `needsHumanReview`, `attachments[]`
 - `GET .../messages/{mid}/resume/`, `.../original/`, `.../attachments/{index}/` — téléchargements JWT privés (fetch authentifié → Blob)

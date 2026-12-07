@@ -11,16 +11,20 @@ from services.channel_crypto import encrypt_secret
 class EmailInboxSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=False, trim_whitespace=False, max_length=1024)
     enabled = StrictBooleanField(required=False)
+    default_offer = serializers.SerializerMethodField()
     pending_assignment_count = serializers.IntegerField(read_only=True, default=0)
     pending_analysis_count = serializers.IntegerField(read_only=True, default=0)
     sync_status = serializers.SerializerMethodField()
 
     class Meta:
         model = RecruitmentEmailInbox
-        fields = ['id', 'provider', 'host', 'username', 'password', 'folder', 'enabled',
+        fields = ['id', 'provider', 'host', 'username', 'password', 'folder', 'default_offer', 'enabled',
                   'verified_at', 'last_sync_at', 'next_sync_at', 'error_code',
                   'pending_assignment_count', 'pending_analysis_count', 'sync_status', 'created_at']
         read_only_fields = ['id', 'provider', 'verified_at', 'last_sync_at', 'next_sync_at', 'error_code', 'created_at']
+
+    def get_default_offer(self, obj):
+        return None
 
     def get_sync_status(self, obj) -> str:
         if obj.error_code:
