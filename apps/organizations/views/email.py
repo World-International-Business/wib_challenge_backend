@@ -58,7 +58,8 @@ class EmailInboxViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.R
                 serializer.validated_data.get('redirect_uri') or '',
                 folder=serializer.validated_data['folder'],
                 enabled=serializer.validated_data.get('enabled', True),
-                actor=request.user)
+                actor=request.user,
+                origin=request.headers.get('Origin') or request.headers.get('Referer') or '')
         except MailboxError as exc:
             return Response({'errorCode': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(EmailInboxSerializer(inbox, context={'request': request}).data,

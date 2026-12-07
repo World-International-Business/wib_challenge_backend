@@ -627,10 +627,30 @@ def _sync_imap(inbox, token):
     return result
 
 
-def connect_gmail_inbox(organization, code, redirect_uri, *, folder='INBOX', enabled=True, actor=None):
-    """Crée ou réactive une connexion Gmail OAuth pour l'organisation."""
+def _select_redirect_uri(redirect_uri, origin=''):
+    """Choisit la redirect_uri autorisée : celle fournie si autorisée, celle
+    correspondant à l'origine de la requête, ou l'entrée https en production."""
+    from urllib.parse import urlparse
     allowed = [u.strip() for u in (config('GOOGLE_OAUTH_REDIRECT_URI', default='') or '').split(',') if u.strip()]
-    redirect_uri = redirect_uri if redirect_uri in allowed else (allowed[0] if allowed else redirect_uri)
+    if redirect_uri in allowed:
+        return redirect_uri
+    if not allowed:
+        return redirect_uri
+    origin_host = urlparse(origin or '').netloc.lower()
+    if origin_host:
+        match = next((uri for uri in allowed if urlparse(uri).netloc.lower() == origin_host), None)
+        if match:
+            return match
+    if not settings.DEBUG:
+        https_uri = next((uri for uri in allowed if uri.startswith('https://')), None)
+        if https_uri:
+            return https_uri
+    return allowed[0]
+
+
+def connect_gmail_inbox(organization, code, redirect_uri, *, folder='INBOX', enabled=True, actor=None, origin=''):
+    """Crée ou réactive une connexion Gmail OAuth pour l'organisation."""
+    redirect_uri = _select_redirect_uri(redirect_uri, origin)
     payload = _google_token({'grant_type': 'authorization_code', 'code': code, 'redirect_uri': redirect_uri})
     if GMAIL_READONLY_SCOPE not in (payload.get('scope') or '').split():
         raise MailboxError('gmail_scope_missing')

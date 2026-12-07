@@ -755,6 +755,20 @@ class GmailOAuthPipelineTests(TestCase):
         with patch('services.recruitment_email.requests', fake_gmail_requests(messages)):
             return sync_inbox(self.inbox.pk)
 
+    def test_redirect_uri_selection_prefers_request_origin_and_https_in_production(self):
+        from services.recruitment_email import _select_redirect_uri
+        uris = ('http://localhost:5173/auth/google/callback,'
+                'https://recrutement.example.test/auth/google/callback')
+        with patch('services.recruitment_email.config', side_effect=lambda key, default='': uris if key == 'GOOGLE_OAUTH_REDIRECT_URI' else default):
+            selected = _select_redirect_uri('', 'https://recrutement.example.test/organization/profil')
+            self.assertEqual(selected, 'https://recrutement.example.test/auth/google/callback')
+            with override_settings(DEBUG=False):
+                self.assertEqual(_select_redirect_uri('', ''), 'https://recrutement.example.test/auth/google/callback')
+            with override_settings(DEBUG=True):
+                self.assertEqual(_select_redirect_uri('', ''), 'http://localhost:5173/auth/google/callback')
+            self.assertEqual(_select_redirect_uri('https://recrutement.example.test/auth/google/callback', ''),
+                             'https://recrutement.example.test/auth/google/callback')
+
     def test_gmail_connect_endpoint_verifies_and_enables_mailbox(self):
         api = fake_gmail_requests()
         with patch('services.recruitment_email.requests', api):
