@@ -5,12 +5,18 @@ from decouple import config
 from django.conf import settings
 from django.core.mail import send_mail
 from django.utils import timezone
+from rest_framework.exceptions import APIException
 
 from apps.jobs.models import AgentEvent
 from apps.organizations.models import OrganizationChannelCredential as ChannelCred
 from services import linkedin_oauth
 
 logger = logging.getLogger(__name__)
+
+
+class OfferPublishConflict(APIException):
+    status_code = 409
+    default_code = 'offer_publish_conflict'
 
 KNOWN_CHANNELS = ('site_carriere', 'linkedin', 'emploi_cm')
 
@@ -223,7 +229,16 @@ def distribute_offer(offer, channels=None) -> list[dict]:
 
 
 def publish_offer(offer) -> dict:
-    """Bascule l'offre en statut publié et lance la diffusion multi-canaux."""
+    """Bascule l'offre en statut publié et lance la diffusion multi-canaux.
+
+    Une offre dont expires_at est dépassé ne peut pas être (re)publiée :
+    le recruteur doit d'abord prolonger la date d'expiration.
+    """
+    if offer.expires_at and offer.expires_at <= timezone.now():
+        raise OfferPublishConflict({
+            'code': 'OFFER_EXPIRED',
+            'detail': "Cette offre est expirée : prolongez sa date d'expiration avant de la republier.",
+        })
     if offer.status != offer.Status.PUBLISHED:
         offer.status = offer.Status.PUBLISHED
         offer.published_at = timezone.now()

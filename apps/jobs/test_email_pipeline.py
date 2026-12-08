@@ -172,7 +172,8 @@ class EmailPipelineTests(TestCase):
     def test_nomenclature_accepts_internship_terms_and_offer_title_only_subjects(self):
         for index, subject in enumerate(['Stage de 6 mois', 'Candidature alternance', 'PFE développement',
                                          'Developpeur', 'Re: developpeur fullstack'], start=1):
-            receipt, _ = ingest_message(self.inbox, '42', index, self.raw_email(subject=subject))
+            receipt, _ = ingest_message(self.inbox, '42', index, self.raw_email(
+                subject=subject, sender=f'C{index} <c{index}@example.test>'))
             self.assertNotEqual(receipt.error_code, 'candidacy_subject_required', subject)
             self.assertIn(receipt.status, ('imported', 'rejected'), subject)
         self.assertEqual(JobApplication.objects.count(), 2)
@@ -688,6 +689,41 @@ class EmailPipelineTests(TestCase):
         client.ssl_context.wrap_socket.assert_called_once_with(connect.return_value, server_hostname='imap.example.test')
 
 
+    def test_duplicate_application_from_same_sender_is_ignored(self):
+        raw_first = self.raw_email(sender='Walter <walter@example.test>')
+        result, _ = self.sync(raw_first, uid=1)
+        self.assertEqual(result['created'], 1)
+        self.assertEqual(JobApplication.objects.count(), 1)
+        raw_second = self.raw_email(sender='Walter <walter@example.test>', body='Je renvoie mon CV.')
+        result, _ = self.sync(raw_second, uid=2)
+        self.assertEqual(JobApplication.objects.count(), 1)
+        receipt = RecruitmentEmailMessage.objects.order_by('-received_at').first()
+        self.assertEqual(receipt.status, 'ignored')
+        self.assertEqual(receipt.error_code, 'duplicate_application')
+        self.assertIsNone(receipt.application)
+        self.assertEqual(receipt.analysis_state, 'manual')
+
+    def test_rejected_application_frees_the_slot_for_a_new_email(self):
+        application = JobApplication.objects.create(
+            job_offer=self.offer, applicant_name='Walter', applicant_email='walter@example.test',
+            status=JobApplication.ApplicationStatus.REJECTED)
+        result, _ = self.sync(self.raw_email(sender='Walter <walter@example.test>'), uid=3)
+        self.assertEqual(result['created'], 1)
+        self.assertEqual(JobApplication.objects.exclude(pk=application.pk).count(), 1)
+
+    def test_manual_assignment_of_a_duplicate_raises_duplicate_application(self):
+        self.sync(self.raw_email(sender='Walter <walter@example.test>'), uid=1)
+        receipt, _ = ingest_message(self.inbox, '42', 2, self.raw_email(
+            subject='Candidature pour un poste', sender='Walter <walter@example.test>',
+            body='Autre candidature.'))
+        self.assertEqual(receipt.status, 'rejected')
+        with self.assertRaises(MailboxError) as ctx:
+            assign_message(receipt.pk, self.offer)
+        self.assertEqual(str(ctx.exception), 'duplicate_application')
+
+
+@override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+                   PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
 def fake_gmail_requests(messages=None, *, email='rh@example.test', labels=('INBOX',), token_payload=None, post_status=200):
     """Double HTTP pour oauth2.googleapis.com/token et l'API Gmail."""
     api = MagicMock()
@@ -712,8 +748,6 @@ def fake_gmail_requests(messages=None, *, email='rh@example.test', labels=('INBO
     return api
 
 
-@override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
-                   PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
 class GmailOAuthPipelineTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -886,3 +920,96 @@ class GmailOAuthPipelineTests(TestCase):
             self.assertEqual(sync_inbox(self.inbox.pk)['status'], 'busy_or_disabled')
             api.get.assert_not_called()
 
+
+@override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
+                   PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'],
+                   CELERY_TASK_ALWAYS_EAGER=True)
+class OfferExpiryAndVerificationTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        users = get_user_model().objects
+        cls.owner = users.create_user(email='rh@example.test', password='test')
+        cls.candidate = users.create_user(email='candidate@example.test', password='test')
+        cls.org = Organization.objects.create(account=cls.owner, name='Example')
+        cls.category = JobCategory.objects.create(title='Developer')
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.candidate)}')
+        self.offer = JobOffer.objects.create(
+            company=self.org, poste=self.category, title='Développeur', status='published')
+
+    def test_periodic_task_marks_published_offer_as_expired(self):
+        from apps.jobs.tasks import expire_published_offers
+        self.offer.expires_at = timezone.now() - timedelta(days=1)
+        self.offer.save(update_fields=['expires_at'])
+        self.assertEqual(expire_published_offers(), {'expired': 1})
+        self.offer.refresh_from_db()
+        self.assertEqual(self.offer.status, JobOffer.Status.EXPIRED)
+        self.assertEqual(expire_published_offers(), {'expired': 0})
+
+    def test_apply_on_expired_offer_returns_offer_expired(self):
+        self.offer.expires_at = timezone.now() - timedelta(hours=1)
+        self.offer.save(update_fields=['expires_at'])
+        response = self.client.post(f'/api/jobs/offers/{self.offer.pk}/apply/', {}, format='multipart')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['code'], 'OFFER_EXPIRED')
+
+    def test_publish_refuses_an_expired_offer(self):
+        from services.offer_distribution import OfferPublishConflict, publish_offer
+        self.offer.expires_at = timezone.now() - timedelta(hours=1)
+        self.offer.save(update_fields=['expires_at'])
+        with self.assertRaises(OfferPublishConflict) as ctx:
+            publish_offer(self.offer)
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.offer.status = JobOffer.Status.DRAFT
+        self.offer.save(update_fields=['status'])
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.owner)}')
+        resp = client.post(f'/api/jobs/offers/{self.offer.pk}/publish/')
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()['code'], 'OFFER_EXPIRED')
+
+    def test_apply_duplicate_email_returns_409(self):
+        JobApplication.objects.create(
+            job_offer=self.offer, applicant_name='Dup', applicant_email='candidate@example.test')
+        response = self.client.post(f'/api/jobs/offers/{self.offer.pk}/apply/', {}, format='multipart')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['code'], 'APPLICATION_ALREADY_EXISTS')
+
+    def test_shortlisting_launches_verifications_and_flags_discrepancy(self):
+        from services.candidate_verification import CHECK_TYPES
+        from services.recruitment_decisions import change_application_status
+        self.offer.required_documents = ['diploma']
+        self.offer.save(update_fields=['required_documents'])
+        application = JobApplication.objects.create(
+            job_offer=self.offer, applicant_name='Walter', applicant_email='walter@example.test')
+        with self.captureOnCommitCallbacks(execute=True):
+            change_application_status(application_id=application.pk, actor=self.owner,
+                                      target='shortlisted')
+        checks = {c.check_type: c for c in application.verifications.all()}
+        self.assertEqual(set(checks), set(CHECK_TYPES))
+        self.assertEqual(checks['diplomas'].status, 'discrepancy')
+        self.assertEqual(checks['identity'].status, 'validated')
+        application.refresh_from_db()
+        self.assertTrue(application.needs_human_review)
+        self.assertIn('Diplôme', application.review_reason)
+
+    def test_verifications_endpoint_lists_and_retriggers_checks(self):
+        application = JobApplication.objects.create(
+            job_offer=self.offer, applicant_name='Walter', applicant_email='walter@example.test')
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.owner)}')
+        url = f'/api/jobs/applications/{application.pk}/verifications/'
+        response = client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual({item['checkType'] for item in response.json()},
+                         {'references', 'diplomas', 'identity', 'legal'})
+        response = client.post(url, {'checkType': 'identity'}, format='json')
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()['checkType'], 'identity')
+        response = client.post(url, {'checkType': 'unknown'}, format='json')
+        self.assertEqual(response.status_code, 400)
+        candidate_client = APIClient()
+        candidate_client.credentials(HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.candidate)}')
+        self.assertEqual(candidate_client.get(url).status_code, 404)

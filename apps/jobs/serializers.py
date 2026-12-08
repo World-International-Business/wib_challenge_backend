@@ -3,7 +3,7 @@ from drf_writable_nested import WritableNestedModelSerializer
 from rest_framework import serializers
 
 from apps.organizations.models import Organization
-from .models import JobCategory, JobOffer, JobApplication, RecruitmentDecisionEvent
+from .models import JobCategory, JobOffer, JobApplication, RecruitmentDecisionEvent, CandidateVerification
 from ..core.models import Technology
 from ..core.serializers import TagsSerializerField
 from apps.evaluations.models import SubmissionAttempt
@@ -150,6 +150,15 @@ def email_resume_url(application):
     return None
 
 
+class CandidateVerificationSerializer(serializers.ModelSerializer):
+    """Lecture seule : id, type de contrôle, statut, rapport et dates."""
+
+    class Meta:
+        model = CandidateVerification
+        fields = ['id', 'check_type', 'status', 'report', 'checked_at', 'created_at', 'updated_at']
+        read_only_fields = fields
+
+
 class JobApplicationSerializer(serializers.ModelSerializer):
     use_profile = serializers.BooleanField(required=False, write_only=True)
     profession = serializers.SerializerMethodField(read_only=True)
@@ -159,6 +168,7 @@ class JobApplicationSerializer(serializers.ModelSerializer):
     class Meta:
         model = JobApplication
         fields = '__all__'
+        validators = []
         extra_kwargs = {
             'ai_analysis': {'read_only': True},
             'ai_decision': {'read_only': True},

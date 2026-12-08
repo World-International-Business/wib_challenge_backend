@@ -39,6 +39,7 @@ from .serializers import (
     JobOfferCreateUpdateSerializer, GenerateJobOfferSerializer, JobApplicationSerializer,
     OrganizationApplicationSerializer, RecruitmentDecisionEventSerializer,
     RecruitmentDecisionOptionsSerializer, RecruitmentDecisionRequestSerializer, OfferGenerationErrorSerializer,
+    CandidateVerificationSerializer,
 )
 from ..accounts.permissions import IsOrganization
 from ..accounts.serializers import UserSerializer
@@ -230,9 +231,12 @@ class JobOfferViewSet(viewsets.ModelViewSet):
         from rest_framework.exceptions import ValidationError as DRFValidationError
         
         job_offer = self.get_object()
-        if job_offer.status != JobOffer.Status.PUBLISHED or (
-            job_offer.expires_at and job_offer.expires_at <= timezone.now()
-        ):
+        if job_offer.expires_at and job_offer.expires_at <= timezone.now():
+            return Response(
+                {'code': 'OFFER_EXPIRED', 'detail': 'Cette offre est expirée.', 'fieldErrors': {}, 'metadata': {}},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if job_offer.status != JobOffer.Status.PUBLISHED:
             return Response(
                 {'code': 'JOB_OFFER_CLOSED', 'detail': "Cette offre n'accepte plus de candidatures.", 'fieldErrors': {}, 'metadata': {}},
                 status=status.HTTP_409_CONFLICT,
@@ -242,7 +246,9 @@ class JobOfferViewSet(viewsets.ModelViewSet):
                 {'code': 'PERMISSION_DENIED', 'detail': "Vous ne pouvez pas postuler à votre propre offre.", 'fieldErrors': {}, 'metadata': {}},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        if JobApplication.objects.filter(job_offer=job_offer, user=request.user).exclude(
+        if JobApplication.objects.filter(job_offer=job_offer).filter(
+            Q(user=request.user) | Q(applicant_email__iexact=request.user.email)
+        ).exclude(
             status=JobApplication.ApplicationStatus.REJECTED
         ).exists():
             return Response(
@@ -978,6 +984,35 @@ class JobApplicationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelView
         
         serializer = self.get_serializer(application)
         return Response(serializer.data)
+
+    @extend_schema(
+        summary="Contrôles de cohérence d'une candidature (vérifications)",
+        description=(
+            "GET : liste les 4 contrôles (references, diplomas, identity, legal) avec "
+            "statut (pending, in_progress, validated, discrepancy), rapport et dates. "
+            "POST {check_type} : relance manuellement un contrôle."
+        ),
+        request=None,
+        responses={200: CandidateVerificationSerializer(many=True)},
+    )
+    @action(detail=True, methods=['get', 'post'], url_path='verifications')
+    def verifications(self, request, pk=None):
+        from services.candidate_verification import CHECK_TYPES, ensure_verifications, trigger_verification
+        from services.recruitment_decisions import require_recruiter
+
+        application = self.get_object()
+        require_recruiter(application, request.user)
+        if request.method == 'GET':
+            checks = ensure_verifications(application)
+            return Response(CandidateVerificationSerializer(checks, many=True).data)
+        check_type = request.data.get('check_type') or request.data.get('checkType') or request.data.get('type')
+        if check_type not in CHECK_TYPES:
+            return Response(
+                {'detail': "check_type attendu parmi : " + ', '.join(CHECK_TYPES)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        check = trigger_verification(application, check_type)
+        return Response(CandidateVerificationSerializer(check).data, status=status.HTTP_202_ACCEPTED)
 
     @extend_schema(
         summary="Uploader / préparer le contrat (PDF) pour une candidature",

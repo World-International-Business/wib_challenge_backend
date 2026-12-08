@@ -100,6 +100,10 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'apps.jobs.tasks.dispatch_review_notifications',
         'schedule': 60.0,
     },
+    'expire-published-offers': {
+        'task': 'apps.jobs.tasks.expire_published_offers',
+        'schedule': 300.0,
+    },
 }
 
 # Application definition

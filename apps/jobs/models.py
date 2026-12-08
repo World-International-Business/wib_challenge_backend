@@ -205,9 +205,55 @@ class JobApplication(BaseModel):
         verbose_name = _("Candidature")
         verbose_name_plural = _("Candidatures")
         ordering = ['-submitted_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['job_offer', 'applicant_email'],
+                condition=~models.Q(status='rejected'),
+                name='unique_active_application_per_offer_email'),
+        ]
 
     def __str__(self):
         return f"{self.applicant_name} - {self.job_offer.title}"
+
+
+class CandidateVerification(BaseModel):
+    """
+    Contrôle de cohérence d'un dossier de candidature (références, diplômes,
+    identité, conformité légale). Déclenché automatiquement au passage
+    shortlisted/accepted ou manuellement par un recruteur.
+    """
+
+    class CheckType(models.TextChoices):
+        REFERENCES = 'references', _('Références')
+        DIPLOMAS = 'diplomas', _('Diplômes')
+        IDENTITY = 'identity', _('Identité')
+        LEGAL = 'legal', _('Conformité légale')
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', _('En attente')
+        IN_PROGRESS = 'in_progress', _('En cours')
+        VALIDATED = 'validated', _('Validé')
+        DISCREPANCY = 'discrepancy', _('Incohérence')
+
+    application = models.ForeignKey(JobApplication, on_delete=models.CASCADE,
+                                    related_name='verifications', verbose_name=_("Candidature"))
+    check_type = models.CharField(_("Type de contrôle"), max_length=20, choices=CheckType.choices)
+    status = models.CharField(_("Statut"), max_length=20, choices=Status.choices,
+                              default=Status.PENDING)
+    report = models.TextField(_("Rapport"), blank=True)
+    checked_at = models.DateTimeField(_("Date du contrôle"), null=True, blank=True)
+
+    class Meta:
+        verbose_name = _("Vérification de candidature")
+        verbose_name_plural = _("Vérifications de candidature")
+        ordering = ['check_type']
+        constraints = [
+            models.UniqueConstraint(fields=['application', 'check_type'],
+                                    name='unique_application_verification_type'),
+        ]
+
+    def __str__(self):
+        return f"{self.check_type} - {self.application_id} ({self.status})"
 
 
 class JobApplicationEvaluation(BaseModel):

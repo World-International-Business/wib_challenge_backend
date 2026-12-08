@@ -430,10 +430,17 @@ def assign_message(message_id, offer, *, actor=None):
         raise MailboxError(receipt.error_code or 'message_unavailable')
     raw = base64.b64decode(decrypt_secret(receipt.raw_secret))
     message, name, sender, body, content, extras = application_parts(raw, inbox)
-    application = JobApplication.objects.create(
-        job_offer=offer, applicant_name=name, applicant_email=sender, cover_letter=body,
-        source=JobApplication.ApplicationSource.EMAIL,
-    )
+    if JobApplication.objects.filter(job_offer=offer, applicant_email__iexact=sender).exclude(
+            status=JobApplication.ApplicationStatus.REJECTED).exists():
+        raise MailboxError('duplicate_application')
+    try:
+        with transaction.atomic():
+            application = JobApplication.objects.create(
+                job_offer=offer, applicant_name=name, applicant_email=sender.lower(), cover_letter=body,
+                source=JobApplication.ApplicationSource.EMAIL,
+            )
+    except IntegrityError:
+        raise MailboxError('duplicate_application')
     receipt.resume_file.save(f'{uuid.uuid4().hex}.pdf', ContentFile(content), save=False)
     receipt.extra_attachments = _store_extra_attachments(receipt, extras)
     receipt.application = application
@@ -498,11 +505,25 @@ def ingest_message(inbox, validity, uid, raw):
         audit(inbox, 'email.application_rejected',
               data={'message_id': receipt.pk, 'error_code': receipt.error_code})
         return receipt, True
+    if JobApplication.objects.filter(job_offer=offer, applicant_email__iexact=receipt.sender).exclude(
+            status=JobApplication.ApplicationStatus.REJECTED).exists():
+        receipt.status = 'ignored'
+        receipt.error_code = 'duplicate_application'
+        receipt.analysis_state = 'manual'
+        receipt.save(update_fields=['status', 'error_code', 'analysis_state'])
+        audit(inbox, 'email.application_ignored',
+              data={'message_id': receipt.pk, 'error_code': receipt.error_code})
+        return receipt, True
     try:
         receipt = assign_message(receipt.pk, offer)
     except MailboxError as exc:
         receipt.error_code = str(exc)
-        receipt.save(update_fields=['error_code'])
+        if receipt.error_code == 'duplicate_application':
+            receipt.status = 'ignored'
+            receipt.analysis_state = 'manual'
+            receipt.save(update_fields=['status', 'error_code', 'analysis_state'])
+        else:
+            receipt.save(update_fields=['error_code'])
     return receipt, True
 
 

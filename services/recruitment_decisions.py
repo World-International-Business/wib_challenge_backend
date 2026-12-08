@@ -80,4 +80,7 @@ def change_application_status(*, application_id, actor, target, recruitment_deta
             application.review_reason = ''
             application.save(update_fields=['needs_human_review', 'review_reason'])
             record_event(application, 'review.resolved', actor=actor)
+        if target in ('shortlisted', 'accepted'):
+            from services.candidate_verification import launch_candidate_verifications
+            transaction.on_commit(lambda pk=application.pk: launch_candidate_verifications(pk))
     return application, previous

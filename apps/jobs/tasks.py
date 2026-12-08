@@ -75,3 +75,23 @@ def sync_recruitment_inboxes():
 def analyze_recruitment_emails():
     from services.recruitment_email import analyze_pending_messages
     return analyze_pending_messages()
+
+
+@shared_task
+def expire_published_offers():
+    """Bascule en 'expired' les offres publiées dont expires_at est dépassé."""
+    from apps.jobs.models import JobOffer
+    now = timezone.now()
+    expired = JobOffer.objects.filter(
+        status=JobOffer.Status.PUBLISHED, expires_at__lte=now,
+    ).update(status=JobOffer.Status.EXPIRED, updated_at=now)
+    return {'expired': expired}
+
+
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, retry_jitter=True,
+             retry_kwargs={"max_retries": 3})
+def run_candidate_verification_task(self, check_id):
+    """Exécute un contrôle de cohérence d'une candidature en arrière-plan."""
+    from services.candidate_verification import run_candidate_verification
+    check = run_candidate_verification(check_id)
+    return {'check_id': check.pk, 'status': check.status}
